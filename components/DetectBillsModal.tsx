@@ -100,6 +100,7 @@ export function DetectBillsModal({ visible, onClose, onImported }: Props) {
               name: titleCase(c.merchant),
               merchant: c.merchant,
               amount: c.median_amount,
+              amount_varies: c.amount_variance_pct > 5,
               cadence: c.cadence,
               next_due_date: c.next_estimated,
               auto_detected: true,

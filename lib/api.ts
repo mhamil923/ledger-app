@@ -589,6 +589,16 @@ export const apiClient = {
   getMarketNews: () => api<{ items: NewsItem[] }>('/api/markets/news'),
   getMarketSentiment: () => api<{ fear_greed: { value: number; label: string } | null }>('/api/markets/sentiment'),
   getMarketBrief: () => api<{ brief: MarketBriefRow | null }>('/api/markets/brief'),
+  getPaperIdeas: (opts: { picked?: boolean; status?: PaperStatus | 'open'; brief_id?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (opts.picked != null) q.set('picked', String(opts.picked));
+    if (opts.status) q.set('status', opts.status);
+    if (opts.brief_id) q.set('brief_id', opts.brief_id);
+    if (opts.limit) q.set('limit', String(opts.limit));
+    const qs = q.toString();
+    return api<{ ideas: PaperIdea[] }>(`/api/ideas${qs ? `?${qs}` : ''}`);
+  },
+  getPaperSummary: () => api<{ summary: PaperSummary }>('/api/ideas/summary'),
   generateMarketBrief: (model_tier: 'fast' | 'deep' = 'fast') =>
     api<{ brief: MarketBriefRow }>('/api/markets/brief', { method: 'POST', body: { model_tier } }),
   getCryptoPlan: (opts: { budget?: number | null; symbols?: string[] | null; refresh?: boolean } = {}) => {
@@ -709,6 +719,7 @@ export const apiClient = {
   },
   getTradesSummary: () => api<TradeSummary>('/api/trades/summary'),
 
+  getTradingStatus: () => api<{ trading_enabled: boolean }>('/api/execute/status'),
   getExchangeAccounts: () => api<{ accounts: ExchangeAccount[] }>('/api/execute/accounts'),
   placeOrder: (input: ExecuteOrderInput) =>
     api<{ provider: string; order: unknown }>('/api/execute/order', {
@@ -716,15 +727,19 @@ export const apiClient = {
       body: input,
     }),
 
-  getBills: () => api<{ bills: Bill[]; monthly_total: number }>('/api/bills'),
-  addBill: (input: BillInput) => api<{ bill: Bill }>('/api/bills', { method: 'POST', body: input }),
-  updateBill: (id: string, input: Partial<BillInput> & { active?: boolean; shared_share?: number; shared_with?: string | null }) =>
+  getBills: (month?: string) =>
+    api<BillsMonth>(`/api/bills${month ? `?month=${encodeURIComponent(month)}` : ''}`),
+  addBill: (input: BillInput) => api<{ id: string }>('/api/bills', { method: 'POST', body: input }),
+  updateBill: (id: string, input: BillUpdate) =>
     api<{ ok: true }>(`/api/bills/${id}`, { method: 'PATCH', body: input }),
+  /** For a bill paid outside your linked accounts. */
   markBillPaid: (id: string, paid_at: string, amount?: number) =>
-    api<{ ok: true }>(`/api/bills/${id}/payments`, {
-      method: 'POST',
-      body: { paid_at, amount, advance_due_date: true },
-    }),
+    api<{ ok: true }>(`/api/bills/${id}/payments`, { method: 'POST', body: { paid_at, amount } }),
+  /** "This charge isn't this bill" (or undo). */
+  setBillPaymentIgnored: (billId: string, paymentId: string, ignored: boolean) =>
+    api<{ ok: true }>(`/api/bills/${billId}/payments/${paymentId}`, { method: 'PATCH', body: { ignored } }),
+  deleteBillPayment: (billId: string, paymentId: string) =>
+    api<{ ok: true }>(`/api/bills/${billId}/payments/${paymentId}`, { method: 'DELETE' }),
   deleteBill: (id: string) => api<{ ok: true }>(`/api/bills/${id}`, { method: 'DELETE' }),
 
   // ---- Envelope budget (Actual Budget model) ----
@@ -837,13 +852,30 @@ export type BillCadence = 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'ann
 
 export interface BillInput {
   name: string;
-  merchant?: string;
+  /** Text that appears on the bank charge, e.g. "Wheaton Center". */
+  merchant?: string | null;
   amount: number;
+  /** The charge changes each time (utilities, rent with fees). */
+  amount_varies?: boolean;
   currency?: string;
   cadence: BillCadence;
   next_due_date?: string;
+  /** Put it in an existing category; omit to create one named after the bill. */
+  category_id?: string | null;
+  shared_share?: number;
+  shared_with?: string | null;
   auto_detected?: boolean;
+  /** For a bill that ends: what's still owed after the last payment. Null removes it. */
+  payoff_balance?: number | null;
+  /** The due date that last payment covered (the server defaults to the one before next_due_date). */
+  payoff_as_of?: string;
 }
+
+export type BillUpdate = Partial<Omit<BillInput, 'category_id' | 'next_due_date'>> & {
+  category_id?: string;
+  next_due_date?: string | null;
+  active?: boolean;
+};
 
 export interface RecurringCandidate {
   merchant: string;
@@ -867,26 +899,96 @@ export interface DetectedAnnualFee {
   description: string;
 }
 
+/** paid: a bank charge (or your "Mark paid") settled it. due: past the due
+ *  date by a day or two (banks post late). late: past that with no charge. */
+export type BillStatus = 'paid' | 'due' | 'late' | 'due_soon' | 'upcoming';
+
+export interface BillOccurrence {
+  due_date: string;
+  status: BillStatus;
+  /** Your expected share. */
+  expected: number;
+  paid_amount: number | null;
+  paid_share: number | null;
+  paid_date: string | null;
+  paid_description: string | null;
+  paid_account: string | null;
+  paid_manually: boolean;
+}
+
+export interface BillPayment {
+  id: string;
+  paid_at: string;
+  amount: number;
+  covers_due_date: string | null;
+  source: 'auto' | 'manual';
+  ignored: boolean;
+  description: string | null;
+  account_name: string | null;
+  transaction_id: string | null;
+  /** A second charge for a due date that was already paid. */
+  extra: boolean;
+}
+
+/** Balance left on a bill that ends (installment plan, loan), worked out
+ *  from its linked payments. */
+export interface BillPayoff {
+  balance_start: number;
+  as_of: string;
+  balance_left: number;
+  payments_left: number | null;
+  /** Last payment's due date; once paid off, the due date that cleared it. */
+  payoff_date: string | null;
+  /** The last payment: never more than what's left. */
+  final_payment: number | null;
+  paid_off: boolean;
+}
+
 export interface Bill {
   id: string;
   name: string;
   merchant: string | null;
   amount: number;
+  amount_varies: boolean;
   currency: string;
   cadence: BillCadence;
   next_due_date: string | null;
   account_id: string | null;
+  category_id: string | null;
+  category_name: string | null;
   auto_detected: boolean;
   active: boolean;
-  created_at: string;
-  updated_at: string;
+  shared_share: number;
+  shared_with: string | null;
+  /** Null for bills that don't end. */
+  payoff: BillPayoff | null;
+  /** Full expected charge (for bills that vary, judged from recent charges). */
+  expected_amount: number;
+  your_share: number;
+  /** Your share per month. */
   monthly_equivalent: number;
-  last_paid_at: string | null;
-  total_paid: number;
-  last_charge_amount?: number | null;
-  last_charge_date?: string | null;
-  /** Latest charge differs from the saved amount (e.g. utilities added to rent). */
-  amount_changed?: boolean;
+  status: BillStatus;
+  days_until_due: number | null;
+  last_payment: BillPayment | null;
+  /** Due dates in the month asked for. */
+  occurrences: BillOccurrence[];
+  payments: BillPayment[];
+}
+
+export interface BillsMonth {
+  month: string;
+  today: string;
+  bills: Bill[];
+  totals: {
+    due: number;
+    paid: number;
+    remaining: number;
+    remaining_count: number;
+    late_count: number;
+    monthly_equivalent: number;
+  };
+  reimbursements: Array<{ category_id: string; from: string | null; amount: number }>;
+  monthly_total: number;
 }
 
 export interface BudgetSettings {
@@ -916,16 +1018,28 @@ export interface EnvelopeCategory extends Category {
   carryover: number;
   /** What's left to spend: carryover + budgeted + activity. */
   balance: number;
-  bill: {
-    id: string;
-    cadence: BillCadence;
-    amount: number;
-    next_due_date: string | null;
-    monthly_equivalent: number;
-    /** Fraction someone else pays you back (0.5 = split rent). */
-    shared_share: number;
-    shared_with: string | null;
-  } | null;
+  /** Bills filed in this category (rent and electric can share one). */
+  bills: EnvelopeBill[];
+  /** What this category's bills need this month, or null without bills. */
+  bill_plan: number | null;
+}
+
+export interface EnvelopeBill {
+  id: string;
+  name: string;
+  cadence: BillCadence;
+  expected_amount: number;
+  your_share: number;
+  amount_varies: boolean;
+  next_due_date: string | null;
+  monthly_equivalent: number;
+  shared_share: number;
+  shared_with: string | null;
+  /** This month; 'none' when nothing is due (a yearly bill). */
+  status: BillStatus | 'none';
+  due_date: string | null;
+  paid_date: string | null;
+  paid_share: number | null;
 }
 
 export interface EnvelopeGroup {
@@ -956,6 +1070,8 @@ export interface EnvelopeBudget {
     transfers_excluded: number;
     available_in_categories: number;
   };
+  /** Your share of bills due this month. */
+  bills: { due: number; paid: number; remaining: number; remaining_count: number; late_count: number };
   groups: EnvelopeGroup[];
   income_categories: Array<{ id: string; name: string; activity: number }>;
 }
@@ -1070,6 +1186,13 @@ export interface BriefOpportunity {
   price: number;
   backtest: { n: number; win_rate: number; win_rate_lower: number; avg_r: number };
   conviction: number;
+  /** Claude's odds of hitting target 1 before the stop (briefs from before the paper log lack these). */
+  probability?: number;
+  base_probability?: number;
+  /** Expected result per trade, in R. */
+  ev_r?: number;
+  holding_note?: string | null;
+  paper_logged?: boolean;
   thesis: string;
   catalyst: string;
   risks: string;
@@ -1083,6 +1206,8 @@ export interface MarketBrief {
   drivers: Array<{ title: string; detail: string; effect: 'bullish' | 'bearish' | 'mixed'; assets: string }>;
   event_watch: Array<{ title: string; when: string; why_it_matters: string; playbook: string }>;
   opportunities: BriefOpportunity[];
+  passed?: Array<{ candidate_id: string; symbol: string; horizon: BriefOpportunity['horizon']; direction: 'long' | 'short'; setup_label: string; reason: string }>;
+  holdings?: { total: number; assets: Array<{ symbol: string; value: number; share: number; pl_pct: number | null; breakeven: number | null }> } | null;
   watch: Array<{ symbol: string; note: string }>;
   avoid: Array<{ symbol: string; reason: string }>;
   sources: Array<{ title: string; url: string }>;
@@ -1097,6 +1222,84 @@ export interface MarketBriefRow {
   created_at: string;
   model: string;
   data: MarketBrief;
+}
+
+// ---------------------------------------------------------------------------
+// Paper log (trade ideas followed forward against real prices)
+// ---------------------------------------------------------------------------
+
+export type PaperStatus = 'open_order' | 'filled' | 'closed' | 'not_filled';
+
+export interface PaperIdea {
+  id: string;
+  brief_id: string | null;
+  created_at: string;
+  symbol: string;
+  asset_type: AssetType;
+  horizon: BriefOpportunity['horizon'];
+  direction: 'long' | 'short';
+  setup_id: string;
+  setup_label: string;
+  order_type: 'market' | 'limit' | 'stop';
+  order_price: number;
+  risk: number;
+  atr: number;
+  price_at_creation: number;
+  targets_r: number[];
+  picked: boolean;
+  base_probability: number;
+  probability: number | null;
+  bt_n: number;
+  bt_win_rate_lower: number | null;
+  bt_avg_r: number | null;
+  thesis: string | null;
+  catalyst: string | null;
+  risks: string | null;
+  pass_reason: string | null;
+  event_risk: string | null;
+  holding_note: string | null;
+  model: string | null;
+  status: PaperStatus;
+  filled_at: string | null;
+  fill_price: number | null;
+  closed_at: string | null;
+  exit_price: number | null;
+  outcome: 'target' | 'stop' | 'timeout' | null;
+  result_r: number | null;
+  result_pct: number | null;
+  checked_at: string | null;
+  stop_price: number;
+  target_price: number;
+}
+
+export interface PaperGroupStats {
+  logged: number;
+  open: number;
+  not_filled: number;
+  closed: number;
+  wins: number;
+  stops: number;
+  timeouts: number;
+  win_rate: number | null;
+  win_rate_lower: number | null;
+  avg_r: number | null;
+  avg_r_lower: number | null;
+  total_r: number;
+  predicted_win_rate: number | null;
+}
+
+export interface PaperSummary {
+  rules_version: number;
+  since: string | null;
+  picked: PaperGroupStats;
+  passed: PaperGroupStats;
+  by_horizon: Record<BriefOpportunity['horizon'], PaperGroupStats>;
+  calibration: Array<{ label: string; n: number; predicted: number; actual: number }>;
+  brier: { claude: number | null; backtest: number | null; n: number };
+  readiness: {
+    ready: boolean;
+    checks: Array<{ id: string; label: string; detail: string; passed: boolean; progress: number | null }>;
+  };
 }
 
 // ---------------------------------------------------------------------------

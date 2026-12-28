@@ -15,18 +15,20 @@ import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { ScreenHeader } from '../../components/ScreenHeader';
 import { AnalysisModal } from '../../components/AnalysisModal';
+import { PaperLog, paperStatus } from '../../components/PaperLog';
 import {
   apiClient,
   type BriefOpportunity,
   type MarketBriefRow,
   type MarketEvent,
   type NewsItem,
+  type PaperIdea,
   type WatchlistItem,
 } from '../../lib/api';
 import { formatPrice, formatRelativeTime } from '../../lib/format';
 import { colors, radius, spacing, type } from '../../theme/colors';
 
-type Tab = 'brief' | 'calendar' | 'news';
+type Tab = 'brief' | 'record' | 'calendar' | 'news';
 
 const IMPACT_COLOR: Record<MarketEvent['impact'], string> = {
   high: colors.negative,
@@ -73,21 +75,22 @@ export default function MarketsScreen() {
       </View>
 
       <View style={styles.segment}>
-        {(['brief', 'calendar', 'news'] as const).map((t) => (
+        {(['brief', 'record', 'calendar', 'news'] as const).map((t) => (
           <Pressable key={t} onPress={() => setTab(t)} style={[styles.segBtn, tab === t && styles.segBtnActive]}>
             <Ionicons
-              name={t === 'brief' ? 'sparkles-outline' : t === 'calendar' ? 'calendar-outline' : 'newspaper-outline'}
+              name={t === 'brief' ? 'sparkles-outline' : t === 'record' ? 'stats-chart-outline' : t === 'calendar' ? 'calendar-outline' : 'newspaper-outline'}
               size={14}
               color={tab === t ? colors.text : colors.textDim}
             />
             <Text style={[styles.segText, tab === t && styles.segTextActive]}>
-              {t === 'brief' ? 'AI Brief' : t === 'calendar' ? 'Calendar' : 'News'}
+              {t === 'brief' ? 'AI Brief' : t === 'record' ? 'Results' : t === 'calendar' ? 'Calendar' : 'News'}
             </Text>
           </Pressable>
         ))}
       </View>
 
       {tab === 'brief' ? <BriefView onOpen={openAnalysis} watch={watchQ.data?.items ?? []} /> : null}
+      {tab === 'record' ? <PaperLog /> : null}
       {tab === 'calendar' ? <CalendarView q={calendarQ} /> : null}
       {tab === 'news' ? <NewsView /> : null}
 
@@ -203,6 +206,11 @@ function Brief({ row, onOpen, watch }: { row: MarketBriefRow; onOpen: (s: string
   const d = row.data;
   const regime = d.market_regime === 'risk_on' ? ['RISK-ON', colors.positive] : d.market_regime === 'risk_off' ? ['RISK-OFF', colors.negative] : ['MIXED', colors.warning];
   const onWatch = (s: string): boolean => watch.some((w) => w.symbol.toUpperCase() === s.toUpperCase());
+  const paperQ = useQuery({ queryKey: ['ideas', 'brief', row.id], queryFn: () => apiClient.getPaperIdeas({ brief_id: row.id }), staleTime: 60_000 });
+  const paperFor = (id: string): PaperIdea | undefined =>
+    paperQ.data?.ideas.find((p) => `${p.symbol}:${p.horizon}:${p.setup_id}` === id);
+  const [showPassed, setShowPassed] = useState(false);
+  const passed = d.passed ?? [];
   return (
     <>
       <View style={styles.card}>
@@ -224,8 +232,39 @@ function Brief({ row, onOpen, watch }: { row: MarketBriefRow; onOpen: (s: string
             Nothing worth taking right now — no measured setup lines up with the news. Sitting out is a position.
           </Text>
         ) : (
-          d.opportunities.map((o) => <OpportunityCard key={o.candidate_id} o={o} onOpen={onWatch(o.symbol) ? () => onOpen(o.symbol, o.asset_type) : undefined} />)
+          d.opportunities.map((o) => (
+            <OpportunityCard
+              key={o.candidate_id}
+              o={o}
+              paper={paperFor(o.candidate_id)}
+              onOpen={onWatch(o.symbol) ? () => onOpen(o.symbol, o.asset_type) : undefined}
+            />
+          ))
         )}
+        {passed.length ? (
+          <>
+            <Pressable onPress={() => setShowPassed((x) => !x)} style={styles.openBtn}>
+              <Text style={styles.openBtnText}>
+                {showPassed ? 'Hide' : 'Show'} the {passed.length} measured setup{passed.length === 1 ? '' : 's'} it passed on
+              </Text>
+              <Ionicons name={showPassed ? 'chevron-up' : 'chevron-down'} size={14} color={colors.accent} />
+            </Pressable>
+            {showPassed
+              ? passed.map((p) => {
+                  const pi = paperFor(p.candidate_id);
+                  return (
+                    <View key={p.candidate_id} style={styles.listItem}>
+                      <Text style={styles.itemTitle}>
+                        {p.symbol} {p.direction === 'long' ? 'long' : 'short'} <Text style={styles.meta}>· {HORIZON_LABEL[p.horizon]} · {p.setup_label}</Text>
+                      </Text>
+                      <Text style={styles.body}>{p.reason}</Text>
+                      {pi ? <Text style={[styles.meta, { color: paperStatus(pi).color }]}>Paper: {paperStatus(pi).text}</Text> : null}
+                    </View>
+                  );
+                })
+              : null}
+          </>
+        ) : null}
       </Section>
 
       {d.event_watch.length ? (
@@ -308,7 +347,7 @@ function Stars({ n }: { n: number }) {
   );
 }
 
-function OpportunityCard({ o, onOpen }: { o: BriefOpportunity; onOpen?: () => void }) {
+function OpportunityCard({ o, paper, onOpen }: { o: BriefOpportunity; paper?: PaperIdea; onOpen?: () => void }) {
   const long = o.direction === 'long';
   const risk = Math.abs((o.entry_zone[0] + o.entry_zone[1]) / 2 - o.stop_loss);
   const reward = Math.abs(o.targets[0]! - (o.entry_zone[0] + o.entry_zone[1]) / 2);
@@ -322,7 +361,14 @@ function OpportunityCard({ o, onOpen }: { o: BriefOpportunity; onOpen?: () => vo
           </View>
           <Text style={styles.meta}>{HORIZON_LABEL[o.horizon]}</Text>
         </View>
-        <Stars n={o.conviction} />
+        {o.probability != null ? (
+          <View style={{ alignItems: 'flex-end' }}>
+            <Text style={styles.prob}>{Math.round(o.probability * 100)}%</Text>
+            <Text style={styles.levelLabel}>CHANCE OF TARGET 1</Text>
+          </View>
+        ) : (
+          <Stars n={o.conviction} />
+        )}
       </View>
       <Text style={styles.meta}>
         {o.setup_label} · {o.entry_kind === 'trigger_now' ? 'enter now' : o.entry_kind === 'pullback' ? 'wait for the pullback' : 'enter on the breakout'} · now{' '}
@@ -338,6 +384,20 @@ function OpportunityCard({ o, onOpen }: { o: BriefOpportunity; onOpen?: () => vo
         {Math.round(o.backtest.win_rate_lower * 100)}%) · avg {o.backtest.avg_r >= 0 ? '+' : ''}
         {o.backtest.avg_r.toFixed(2)}R · reward:risk {risk > 0 ? (reward / risk).toFixed(1) : '–'}
       </Text>
+      {o.probability != null && o.base_probability != null ? (
+        <Text style={styles.odds}>
+          Claude&apos;s odds {Math.round(o.probability * 100)}% vs measured {Math.round(o.base_probability * 100)}%
+          {o.ev_r != null ? ` · expected ${o.ev_r >= 0 ? '+' : ''}${o.ev_r.toFixed(2)}R per trade` : ''}
+        </Text>
+      ) : null}
+      {paper ? (
+        <View style={styles.rowGap}>
+          <Ionicons name="document-text-outline" size={13} color={paperStatus(paper).color} />
+          <Text style={[styles.odds, { color: paperStatus(paper).color }]}>Paper log: {paperStatus(paper).text}</Text>
+        </View>
+      ) : o.paper_logged === false ? (
+        <Text style={styles.odds}>Paper log: this setup was already being followed from an earlier brief.</Text>
+      ) : null}
       {o.event_risk ? (
         <View style={styles.warn}>
           <Ionicons name="warning-outline" size={14} color={colors.warning} />
@@ -347,6 +407,7 @@ function OpportunityCard({ o, onOpen }: { o: BriefOpportunity; onOpen?: () => vo
       <Text style={styles.body}>{o.thesis}</Text>
       {o.catalyst ? <Text style={styles.body}><Text style={styles.itemTitle}>Catalyst: </Text>{o.catalyst}</Text> : null}
       {o.risks ? <Text style={styles.body}><Text style={styles.itemTitle}>Risks: </Text>{o.risks}</Text> : null}
+      {o.holding_note ? <Text style={styles.body}><Text style={styles.itemTitle}>Your position: </Text>{o.holding_note}</Text> : null}
       {onOpen ? (
         <Pressable onPress={onOpen} style={styles.openBtn}>
           <Text style={styles.openBtnText}>Open chart & full analysis</Text>
@@ -630,6 +691,7 @@ const styles = StyleSheet.create({
   link: { ...type.caption, color: colors.accent, paddingVertical: 3 },
   opp: { borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, padding: spacing.md, gap: 6, marginBottom: spacing.sm },
   oppSym: { ...type.heading, color: colors.text },
+  prob: { ...type.title, color: colors.text, fontSize: 18 },
   levels: { flexDirection: 'row', gap: spacing.sm, backgroundColor: colors.bgElevated, borderRadius: radius.sm, padding: spacing.sm },
   levelLabel: { ...type.micro, color: colors.textDim, fontSize: 10 },
   levelValue: { ...type.caption, color: colors.text, marginTop: 2 },

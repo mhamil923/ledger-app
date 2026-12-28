@@ -36,6 +36,7 @@ import { useChartHistory } from './useChartHistory';
 import { rsiSeries, smaSeries } from '../lib/chart-indicators';
 import { Scorecard } from './Scorecard';
 import { ExecuteOrderModal } from './ExecuteOrderModal';
+import { useQuery } from '@tanstack/react-query';
 import { colors, radius, spacing, type } from '../theme/colors';
 
 interface Props {
@@ -50,6 +51,9 @@ export function AnalysisModal({ visible, item, onClose }: Props) {
   // modal opens for a different item.
   const [analysisCache, setAnalysisCache] = useState<Record<string, AnalysisResponse>>({});
   const [executeOpen, setExecuteOpen] = useState(false);
+  // Orders are off server-side until ideas are backtested; hide "Take trade" too.
+  const tradingStatus = useQuery({ queryKey: ['trading-status'], queryFn: apiClient.getTradingStatus, staleTime: 5 * 60_000 });
+  const tradingEnabled = tradingStatus.data?.trading_enabled === true;
   const [minWinRate, setMinWinRate] = useMinWinRate();
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -304,7 +308,7 @@ export function AnalysisModal({ visible, item, onClose }: Props) {
                     assetType={item.asset_type}
                     selectedHorizon={horizon}
                     livePrice={livePrice}
-                    onTakeTrade={() => setExecuteOpen(true)}
+                    onTakeTrade={tradingEnabled ? () => setExecuteOpen(true) : undefined}
                     minWinRate={minWinRate}
                   />
                 ) : null}
@@ -386,7 +390,7 @@ export function AnalysisModal({ visible, item, onClose }: Props) {
       </View>
 
       <ExecuteOrderModal
-        visible={executeOpen}
+        visible={executeOpen && tradingEnabled}
         item={item}
         tradeIdea={tradeIdea ?? null}
         analysisData={data?.data ?? null}

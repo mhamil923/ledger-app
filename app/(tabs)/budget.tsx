@@ -161,7 +161,7 @@ export default function BudgetScreen() {
 
           <View style={styles.actionRow}>
             <ActionChip icon="copy-outline" label="Use last month's plan" busy={copyMutation.isPending} onPress={() => copyMutation.mutate()} />
-            <ActionChip icon="receipt-outline" label="Fill in bill amounts" busy={fundBillsMutation.isPending} onPress={() => fundBillsMutation.mutate()} />
+            <ActionChip icon="receipt-outline" label="Plan what bills need" busy={fundBillsMutation.isPending} onPress={() => fundBillsMutation.mutate()} />
           </View>
 
           {data.summary.uncategorized_count > 0 ? (
@@ -264,8 +264,13 @@ export default function BudgetScreen() {
                 <Text style={styles.howStrong}>Spent</Text> is what actually left your bank and cards for that category this month.{'\n\n'}
                 <Text style={styles.howStrong}>Left</Text> is what you can still spend. Anything you don't spend rolls into next month
                 for the same category, so saving up works automatically. Red means you went over.{'\n\n'}
-                <Text style={styles.howStrong}>Yearly bills</Text> (PlayStation, annual fees) get a small amount each month so the full
-                bill is already saved when it's due — the row shows how much you've saved so far.{'\n\n'}
+                <Text style={styles.howStrong}>Bills</Text> are matched to the real bank charges that pay them, so a bill row says
+                "paid ✓" once the charge comes through and shows the next due date otherwise. "Plan what bills need" sets each bill
+                category to exactly that: your share of each charge due this month (rent uses its latest charge, utilities their recent
+                average).{'\n\n'}
+                <Text style={styles.howStrong}>Yearly bills</Text> (PlayStation, annual fees) are saved up for: what's still missing is
+                spread over the months left until the due date, so the full bill is there when it hits. The row shows how much you've
+                saved so far.{'\n\n'}
                 <Text style={styles.howStrong}>Unassigned money</Text> is cash you have that isn't in your plan yet. The goal is to get it
                 to $0 by giving every dollar a category (including Savings or Investing).
               </Text>
@@ -288,6 +293,10 @@ export default function BudgetScreen() {
             setSelected(null);
             setEditing(c);
             setEditorOpen(true);
+          }}
+          onOpenBills={() => {
+            setSelected(null);
+            router.push('/(tabs)/bills');
           }}
         />
       ) : null}
@@ -355,6 +364,17 @@ function GlanceCard({ data, isCurrent }: { data: EnvelopeBudget; isCurrent: bool
         {isCurrent ? <View style={[styles.paceMarker, { left: `${monthPct * 100}%` }]} /> : null}
       </View>
       <Text style={styles.summaryHint}>{pace}</Text>
+      {data.bills.due > 0 ? (
+        <Pressable onPress={() => router.push('/(tabs)/bills')}>
+          <Text style={styles.savingLine}>
+            Bills: {money(data.bills.paid)} paid of {money(data.bills.due)} due
+            {data.bills.remaining_count
+              ? ` · ${money(data.bills.remaining)} still to come (${data.bills.remaining_count})`
+              : ' · all paid ✓'}
+            {data.bills.late_count ? ` · ${data.bills.late_count} past due with no charge seen` : ''} ›
+          </Text>
+        </Pressable>
+      ) : null}
       {saveGroups.length ? (
         <Text style={styles.savingLine}>
           Savings & investing: {money(saving)} set aside this month · {money(saved)} saved in total
@@ -397,7 +417,9 @@ function UnassignedCard({ data, isCurrent }: { data: EnvelopeBudget; isCurrent: 
           </Text>
           <Text style={styles.noticeDesc}>
             {over
-              ? isCurrent
+              ? s.overspent_last_month >= -tb * 0.5
+                ? `${money(s.overspent_last_month)} of this is overspending from ${displayMonth(shiftMonth(data.month, -1), { month: 'long' })}: categories that went over don't carry a negative balance, the overage comes out of this month instead (same as Actual). Lower a few planned amounts, or tap an overspent category last month and cover it.`
+                : isCurrent
                 ? s.income < 1
                   ? "No paychecks have landed this month yet, so this is normal early in the month — it fills in as you get paid. If it's still negative after payday, lower a few planned amounts."
                   : `Only ${money(s.income)} has come in so far this month. Paychecks still to come will shrink this as they land — if it's still negative after your last paycheck of the month, lower a few planned amounts.`

@@ -1,5 +1,5 @@
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import type { EnvelopeCategory } from '../lib/api';
+import type { EnvelopeBill, EnvelopeCategory } from '../lib/api';
 import { colors, radius, spacing, type } from '../theme/colors';
 
 interface Props {
@@ -41,32 +41,32 @@ export function BudgetColumnsHeader() {
  * Yearly/quarterly bills show how much has been saved toward the next bill.
  */
 export function BudgetCategoryRow({ category, onPress }: Props) {
-  const { budgeted, activity, balance, carryover, bill } = category;
+  const { budgeted, activity, balance, carryover, bills } = category;
   const narrow = useWindowDimensions().width < 640;
   const spent = Math.max(0, -activity);
   const refund = activity > 0.004;
   const over = balance < -0.004;
-  const sinking = bill && bill.cadence !== 'monthly' && bill.cadence !== 'weekly' && bill.cadence !== 'biweekly';
+  // A yearly/quarterly bill alone in its category is saved up for month by month.
+  const only = bills.length === 1 ? bills[0]! : null;
+  const sinking = only && (only.cadence === 'annual' || only.cadence === 'quarterly') ? only : null;
 
   let sub: string | null = null;
   let barPct: number;
   let barColor: string;
-  if (sinking && bill) {
+  if (sinking) {
     const saved = Math.max(0, balance);
-    barPct = bill.amount > 0 ? Math.min(1, saved / bill.amount) : 0;
+    barPct = sinking.your_share > 0 ? Math.min(1, saved / sinking.your_share) : 0;
     barColor = barPct >= 1 ? colors.positive : colors.accent;
-    sub = `${money(bill.amount)} ${CADENCE[bill.cadence] ?? ''}${bill.next_due_date ? ` · due ${shortDate(bill.next_due_date)}` : ''} · saved ${money(saved)} of ${money(bill.amount)}`;
+    sub =
+      sinking.status !== 'none'
+        ? billStatus(sinking)
+        : `saved ${money(saved)} of ${money(sinking.your_share)}${sinking.next_due_date ? ` · due ${shortDate(sinking.next_due_date)}` : ''}`;
   } else {
     const funds = Math.max(0, carryover + budgeted);
     barPct = funds > 0 ? Math.min(1, spent / funds) : spent > 0 ? 1 : 0;
     barColor = over ? colors.negative : barPct > 0.9 ? colors.warning : colors.accent;
-    if (bill) {
-      const mine = bill.amount * (1 - (bill.shared_share || 0));
-      const split = bill.shared_share > 0
-        ? ` · your share ${money(mine)}, ${bill.shared_with ?? 'they'} pay${bill.shared_with ? 's' : ''} ${money(bill.amount - mine)}`
-        : '';
-      const charged = refund ? 0 : spent;
-      sub = `${money(bill.amount)} ${CADENCE[bill.cadence] ?? ''}${split}${bill.next_due_date ? ` · next due ${shortDate(bill.next_due_date)}` : ''}${charged >= mine - 0.01 && charged > 0 ? ' · paid ✓' : ''}`;
+    if (bills.length) {
+      sub = bills.map((b) => (bills.length > 1 ? `${b.name}: ${billStatus(b)}` : billStatus(b))).join(' · ');
     } else if (Math.abs(carryover) >= 0.005) {
       sub = `${carryover > 0 ? 'includes' : 'minus'} ${money(Math.abs(carryover))} ${carryover > 0 ? 'left over' : 'overspent'} from last month`;
     }
@@ -136,7 +136,22 @@ export function BudgetCategoryRow({ category, onPress }: Props) {
   );
 }
 
-const CADENCE: Record<string, string> = { annual: 'yearly', quarterly: 'quarterly', monthly: 'monthly', weekly: 'weekly', biweekly: 'every 2 weeks', custom: '' };
+/** "paid ✓ Dec 2", "due Dec 15", "not charged yet (due Dec 1)", ... */
+function billStatus(b: EnvelopeBill): string {
+  const split = b.shared_share > 0 ? ` (your share of ${money(b.expected_amount)})` : '';
+  switch (b.status) {
+    case 'paid':
+      return `paid ✓${b.paid_date ? ` ${shortDate(b.paid_date)}` : ''}`;
+    case 'late':
+      return `no charge seen yet (was due ${shortDate(b.due_date!)})`;
+    case 'due':
+    case 'due_soon':
+    case 'upcoming':
+      return `${b.amount_varies ? '~' : ''}${money(b.your_share)} due ${shortDate(b.due_date!)}${split}`;
+    default:
+      return b.next_due_date ? `next due ${shortDate(b.next_due_date)}` : '';
+  }
+}
 
 function shortDate(iso: string): string {
   const d = new Date(`${iso}T12:00:00`);

@@ -1,154 +1,147 @@
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import type { Bill } from '../lib/api';
-import { formatPrice } from '../lib/format';
+import type { Bill, BillOccurrence, BillStatus } from '../lib/api';
+import { money } from './BudgetCategoryRow';
 import { colors, radius, spacing, type } from '../theme/colors';
 
 interface Props {
   bill: Bill;
-  onMarkPaid: (bill: Bill) => void;
-  onDelete: (bill: Bill) => void;
-  /** Update the bill's amount to its latest real charge. */
-  onUseLatestAmount?: (bill: Bill, amount: number) => void;
+  /** The due date this row is about. Omit for a bill with nothing due this month. */
+  occurrence?: BillOccurrence;
+  onPress: (bill: Bill) => void;
 }
 
-const CADENCE_LABEL: Record<string, string> = {
+export const CADENCE_LABEL: Record<string, string> = {
   weekly: 'Weekly',
-  biweekly: 'Bi-weekly',
+  biweekly: 'Every 2 weeks',
   monthly: 'Monthly',
   quarterly: 'Quarterly',
-  annual: 'Annual',
-  custom: 'Custom',
+  annual: 'Yearly',
+  custom: 'Monthly',
 };
 
-function daysUntil(iso: string | null): number | null {
-  if (!iso) return null;
-  const due = new Date(`${iso}T00:00:00`).getTime();
+export function shortDate(iso: string, withYear = false): string {
+  return new Date(`${iso}T12:00:00`).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    ...(withYear ? { year: 'numeric' } : {}),
+  });
+}
+
+function daysFromToday(iso: string): number {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  return Math.round((due - today.getTime()) / (24 * 60 * 60 * 1000));
+  return Math.round((new Date(`${iso}T00:00:00`).getTime() - today.getTime()) / 86_400_000);
 }
 
-function dueLabel(days: number | null): { text: string; color: string } {
-  if (days == null) return { text: 'No due date', color: colors.textDim };
-  if (days < 0) return { text: `${Math.abs(days)}d overdue`, color: colors.negative };
-  if (days === 0) return { text: 'Due today', color: colors.warning };
-  if (days === 1) return { text: 'Due tomorrow', color: colors.warning };
-  if (days <= 7) return { text: `Due in ${days}d`, color: colors.warning };
-  return { text: `Due in ${days}d`, color: colors.textMuted };
+const STATUS: Record<BillStatus, { icon: keyof typeof Ionicons.glyphMap; color: string; label: string }> = {
+  paid: { icon: 'checkmark-circle', color: colors.positive, label: 'Paid' },
+  due: { icon: 'time-outline', color: colors.warning, label: 'Due' },
+  late: { icon: 'alert-circle', color: colors.negative, label: 'Not seen' },
+  due_soon: { icon: 'time-outline', color: colors.warning, label: 'Soon' },
+  upcoming: { icon: 'ellipse-outline', color: colors.textDim, label: '' },
+};
+
+/** "$2,520 left · 8 payments · paid off Aug 25, 2027", or "Paid off Aug 25, 2027". */
+export function payoffLine(bill: Bill): string | null {
+  const p = bill.payoff;
+  if (!p) return null;
+  if (p.paid_off) return `Paid off${p.payoff_date ? ` ${shortDate(p.payoff_date, true)}` : ''}`;
+  const parts = [`${money(p.balance_left)} left`];
+  if (p.payments_left != null) parts.push(`${p.payments_left} payment${p.payments_left === 1 ? '' : 's'}`);
+  if (p.payoff_date) parts.push(`paid off ${shortDate(p.payoff_date, true)}`);
+  return parts.join(' · ');
 }
 
-export function BillRow({ bill, onMarkPaid, onDelete, onUseLatestAmount }: Props) {
-  const days = daysUntil(bill.next_due_date);
-  const due = dueLabel(days);
+/** One line describing where a bill stands, in plain words. */
+export function describe(bill: Bill, o?: BillOccurrence): string {
+  if (!o) {
+    if (!bill.active) return 'Paused';
+    if (bill.payoff?.paid_off) return payoffLine(bill)!;
+    if (!bill.next_due_date) return 'No due date yet — tap to set one';
+    const paid = bill.last_payment && !bill.last_payment.ignored ? ` · last paid ${shortDate(bill.last_payment.paid_at, true)}` : '';
+    return `Next due ${shortDate(bill.next_due_date, true)}${paid}`;
+  }
+  switch (o.status) {
+    case 'paid': {
+      const when = o.paid_date ? shortDate(o.paid_date) : shortDate(o.due_date);
+      if (o.paid_manually) return `Marked paid ${when}`;
+      if (o.due_date === bill.payoff?.payoff_date && bill.payoff.paid_off) return `Final payment ${when} · paid off`;
+      const from = o.paid_account ? ` from ${o.paid_account.replace(/\s*\(\d+\)$/, '')}` : '';
+      const split = bill.shared_share > 0 && o.paid_amount != null ? ` · ${money(o.paid_amount)} charged` : '';
+      return `Paid ${when}${from}${split}`;
+    }
+    case 'due':
+      return `Due ${shortDate(o.due_date)} — not charged yet. Banks often post a day or two late.`;
+    case 'late':
+      return `Due ${shortDate(o.due_date)} — no matching charge found. Paid another way? Tap to mark it paid.`;
+    case 'due_soon': {
+      const d = daysFromToday(o.due_date);
+      return `Due ${shortDate(o.due_date)} · ${d <= 0 ? 'today' : d === 1 ? 'tomorrow' : `in ${d} days`}`;
+    }
+    default:
+      return `Due ${shortDate(o.due_date)}`;
+  }
+}
+
+export function BillRow({ bill, occurrence, onPress }: Props) {
+  const st = occurrence ? STATUS[occurrence.status] : null;
+  const shown = occurrence?.status === 'paid' ? occurrence.paid_share ?? occurrence.expected : occurrence?.expected ?? bill.your_share;
+  const approx = bill.amount_varies && occurrence?.status !== 'paid';
+  const split = bill.shared_share > 0;
+  const payoff = payoffLine(bill);
 
   return (
-    <View style={[styles.row, !bill.active && styles.rowInactive]}>
+    <Pressable
+      onPress={() => onPress(bill)}
+      style={({ pressed }) => [styles.row, !bill.active && styles.inactive, pressed && { opacity: 0.75 }]}
+      accessibilityRole="button"
+      accessibilityLabel={`${bill.name}, ${money(shown)}. ${describe(bill, occurrence)}`}
+    >
+      <Ionicons name={st?.icon ?? 'calendar-outline'} size={20} color={st?.color ?? colors.textDim} />
       <View style={styles.body}>
-        <View style={styles.topRow}>
-          <View style={styles.nameBlock}>
-            <Text style={styles.name}>{bill.name}</Text>
-            {bill.merchant && bill.merchant !== bill.name ? (
-              <Text style={styles.merchant}>{bill.merchant}</Text>
-            ) : null}
-          </View>
-          <Text style={styles.amount}>{formatPrice(bill.amount)}</Text>
+        <View style={styles.top}>
+          <Text style={styles.name} numberOfLines={1}>
+            {bill.name}
+          </Text>
+          <Text style={[styles.amount, occurrence?.status === 'paid' && { color: colors.textMuted }]}>
+            {approx ? '~' : ''}
+            {money(shown)}
+          </Text>
         </View>
-        {bill.amount_changed && bill.last_charge_amount != null ? (
-          <View style={styles.changeBox}>
-            <Ionicons name="alert-circle-outline" size={14} color={colors.warning} />
-            <Text style={styles.changeText}>
-              Last charge was {formatPrice(bill.last_charge_amount)}
-              {bill.last_charge_date ? ` on ${new Date(`${bill.last_charge_date}T12:00:00`).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}` : ''}
-            </Text>
-            {onUseLatestAmount ? (
-              <Pressable
-                onPress={() => onUseLatestAmount(bill, bill.last_charge_amount!)}
-                hitSlop={6}
-                style={({ pressed }) => [styles.changeBtn, pressed && { opacity: 0.7 }]}
-              >
-                <Text style={styles.changeBtnText}>Update</Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : null}
-        <View style={styles.bottomRow}>
-          <View style={styles.metaBlock}>
-            <Text style={styles.cadence}>{CADENCE_LABEL[bill.cadence] ?? bill.cadence}</Text>
-            <Text style={[styles.dueText, { color: due.color }]}>· {due.text}</Text>
-          </View>
-          <View style={styles.actions}>
-            <Pressable
-              onPress={() => onMarkPaid(bill)}
-              hitSlop={6}
-              style={({ pressed }) => [styles.iconBtn, styles.payBtn, pressed && { opacity: 0.7 }]}
-            >
-              <Ionicons name="checkmark" size={14} color={colors.positive} />
-              <Text style={styles.payText}>Paid</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => onDelete(bill)}
-              hitSlop={6}
-              style={({ pressed }) => [styles.iconBtn, pressed && { opacity: 0.7 }]}
-            >
-              <Ionicons name="trash-outline" size={14} color={colors.textDim} />
-            </Pressable>
-          </View>
-        </View>
+        <Text style={[styles.sub, occurrence?.status === 'late' && { color: colors.negative }]}>
+          {describe(bill, occurrence)}
+        </Text>
+        <Text style={styles.meta}>
+          {CADENCE_LABEL[bill.cadence]}
+          {split ? ` · your ${Math.round((1 - bill.shared_share) * 100)}% of ${approx ? '~' : ''}${money(bill.expected_amount)}${bill.shared_with ? `, ${bill.shared_with} pays the rest` : ''}` : ''}
+          {bill.amount_varies && !split ? ' · amount varies' : ''}
+          {bill.category_name && bill.category_name !== bill.name ? ` · ${bill.category_name}` : ''}
+        </Text>
+        {payoff && !bill.payoff?.paid_off ? <Text style={styles.payoff}>{payoff}</Text> : null}
       </View>
-    </View>
+    </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
   row: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.md,
     backgroundColor: colors.bgCard,
-    borderRadius: radius.lg,
+    borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.borderSubtle,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
   },
-  rowInactive: { opacity: 0.55 },
-  body: { padding: spacing.lg, gap: spacing.sm },
-  topRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' },
-  nameBlock: { flex: 1, gap: 2 },
-  name: { ...type.heading, color: colors.text },
-  merchant: { ...type.micro, color: colors.textDim },
-  amount: { ...type.heading, color: colors.text, fontVariant: ['tabular-nums' as const] },
-  bottomRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  metaBlock: { flexDirection: 'row', alignItems: 'baseline', gap: spacing.xs, flex: 1 },
-  cadence: { ...type.caption, color: colors.textMuted },
-  dueText: { ...type.caption },
-  actions: { flexDirection: 'row', gap: spacing.xs, alignItems: 'center' },
-  iconBtn: {
-    minWidth: 32,
-    height: 28,
-    paddingHorizontal: spacing.sm,
-    borderRadius: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexDirection: 'row',
-    gap: 4,
-    backgroundColor: colors.bgElevated,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  payBtn: {
-    backgroundColor: 'rgba(34, 197, 94, 0.10)',
-    borderColor: 'rgba(34, 197, 94, 0.3)',
-  },
-  payText: { ...type.micro, color: colors.positive, fontWeight: '700' },
-  changeBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    borderRadius: radius.sm,
-    backgroundColor: 'rgba(245, 158, 11, 0.08)',
-    borderWidth: 1,
-    borderColor: 'rgba(245, 158, 11, 0.3)',
-  },
-  changeText: { ...type.micro, color: colors.text, flex: 1 },
-  changeBtn: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.sm, backgroundColor: colors.warning },
-  changeBtnText: { ...type.micro, color: colors.bg, fontWeight: '700' },
+  inactive: { opacity: 0.55 },
+  body: { flex: 1, gap: 3 },
+  top: { flexDirection: 'row', justifyContent: 'space-between', gap: spacing.sm },
+  name: { ...type.heading, fontSize: 15, color: colors.text, flex: 1 },
+  amount: { ...type.heading, fontSize: 15, color: colors.text, fontVariant: ['tabular-nums' as const] },
+  sub: { ...type.caption, fontSize: 12, color: colors.textMuted, lineHeight: 17 },
+  meta: { ...type.micro, fontSize: 10, color: colors.textDim },
+  payoff: { ...type.micro, fontSize: 11, color: colors.textMuted, fontVariant: ['tabular-nums' as const] },
 });
